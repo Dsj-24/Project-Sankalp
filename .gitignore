@@ -1,0 +1,48 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Model artifacts (regeneratable)
+*.pth
+*.pkl
+*.joblib
+
+# Data outputs (regeneratable)
+features_per_session.xlsx
+features_with_predictions.xlsx
+attention_results.xlsx
+reaction_time_results.xlsx
+short_term_memory_results.xlsx
+buzz_wire_results.xlsx
+session_metadata.xlsx
+
+# Keep seed data templates
+!*_data_template.xlsx
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Environment
+.env
+.env.local

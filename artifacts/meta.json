@@ -1,0 +1,35 @@
+{
+  "input_dim": 10,
+  "n_classes": 2,
+  "feature_columns": [
+    "age",
+    "attention_final_score",
+    "attention_score_mean",
+    "rockets_hit_final",
+    "rt_mean_ms",
+    "rt_std_ms",
+    "rt_hit_rate",
+    "rt_missed_final",
+    "memory_accuracy",
+    "memory_rt_mean_ms"
+  ],
+  "label_mapping": {
+    "0": "Non-ADHD",
+    "1": "ADHD"
+  },
+  "config": {
+    "features_path": "C:\\Users\\dives\\my-streamlit-app\\data\\seed\\features_per_session.xlsx",
+    "label_column": "diagnosis_label",
+    "num_epochs": 30,
+    "batch_size": 16,
+    "lr": 0.001,
+    "d_model": 128,
+    "n_heads": 4,
+    "n_layers": 2
+  },
+  "metrics": {
+    "best_val_acc": 1.0
+  },
+  "version": "0.1.0",
+  "created_at": "2026-03-17T21:52:12"
+}

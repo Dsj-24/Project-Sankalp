@@ -1,0 +1,668 @@
+# Sankalp — Product-Grade Revamp: Architecture + Roadmap
+
+## Current State Summary (from codebase + journal + flowchart)
+
+### What the paper describes
+- **Sankalp**: A non-invasive, game-based ADHD screening framework targeting children.
+- **Pipeline**: Kid-friendly games → event-level logs → session-level feature aggregation → [StandardScaler](file:///c:/Users/dives/my-streamlit-app/train_neuroformer.py#29-35) → **Neuroformer** classifier → probabilistic risk score π(s) ∈ [0,1] → risk tiers (Low / Medium / High) via configurable threshold τ.
+- **Games** (evidence-backed cognitive tasks):
+  - **Space Ranger** → sustained attention (omission/commission errors)
+  - **Whack-a-Rat** → reaction time (mean RT, variance, hit rate)
+  - **Treasure Trail** → short-term/working memory (N-back accuracy, RT)
+  - **Buzz Wire / Steady Tap** → motor steadiness (steadiness index, hits)
+- **Multimodal instrumentation** (paper claims but current code does NOT implement): keystroke/touch, webcam, audio, accelerometer.
+- **Features extracted**: omission/commission errors, reaction time variance, discount rate, path entropy — collapsed per session.
+- **Neuroformer architecture**: `Linear(d_in → d_hidden)` → `TransformerEncoder(d_hidden, heads=4, layers=2)` → mean-pool → `Dropout` → `Linear(d_hidden → num_classes)`. Sequence length **T = 1** (paper explicitly acknowledges this and calls it a limitation).
+- **Output**: softmax probabilities → π(s) = P(ADHD | features) → three-tier risk classification.
+- **Future work** (from paper): T > 1 temporal modeling, more modalities, clinical validation, longitudinal tracking.
+
+### What the code actually does
+| Aspect | Paper/Journal | Code |
+|--------|--------------|------|
+| Games | 3–4 cognitive tasks | ✅ 3 games in [app.py](file:///c:/Users/dives/my-streamlit-app/app.py) + 2 extra in [app_trimmed.tmp](file:///c:/Users/dives/my-streamlit-app/app_trimmed.tmp) (Buzz Wire, Steady Tap) |
+| Event logging | Per-event logs with gaze data | ✅ Implemented but gaze is hard-coded `None` |
+| Feature aggregation | Session-level statistical features | ✅ [aggregate_features()](file:///c:/Users/dives/my-streamlit-app/train_neuroformer.py#400-502) in [train_neuroformer.py](file:///c:/Users/dives/my-streamlit-app/train_neuroformer.py) |
+| Scaling | StandardScaler | ✅ Implemented |
+| Neuroformer | Transformer with T=1 | ✅ Faithful — `x.unsqueeze(1)` gives seq_len=1 |
+| Risk score | π(s) + threshold + tiers | ✅ Implemented in risk tab |
+| Storage | Structured data | ⚠️ Excel files — functional but not production-grade |
+| Backend | Not specified | ❌ No API layer — everything is in Streamlit |
+| Multimodal | Webcam, audio, accelerometer | ❌ Not implemented (placeholder only) |
+| Deployment | Cloud/Docker | ❌ Local Streamlit only |
+
+> [!IMPORTANT]
+> The core [Neuroformer](file:///c:/Users/dives/my-streamlit-app/train_neuroformer.py#91-120) model IS faithful to the paper. The T=1 limitation is explicitly documented. The main engineering debt is architectural: monolithic frontend, no API layer, Excel storage, no tests, no CI/CD.
+
+---
+
+## A. Technical Architecture (Target State)
+
+### Component Diagram
+
+```mermaid
+graph TB
+    subgraph "Frontend (React/Next.js)"
+        UI[Game UI + Dashboards]
+        AUTH[Auth / Consent Flow]
+        DASH[Parent/Clinician Dashboard]
+    end
+
+    subgraph "Backend (FastAPI)"
+        API[REST API Gateway]
+        GS[Game Service]
+        FS[Feature Service]
+        MS[Model Service]
+        US[User Service]
+    end
+
+    subgraph "ML Pipeline"
+        TP[Training Pipeline]
+        INF[Inference Engine]
+        EXP[Experiment Tracker - MLflow]
+    end
+
+    subgraph "Storage"
+        DB[(PostgreSQL)]
+        BLOB[Model Artifact Store]
+        CACHE[Redis Cache]
+    end
+
+    UI --> API
+    AUTH --> API
+    DASH --> API
+    API --> GS
+    API --> FS
+    API --> MS
+    API --> US
+    GS --> DB
+    FS --> DB
+    MS --> INF
+    MS --> BLOB
+    TP --> EXP
+    TP --> BLOB
+    INF --> CACHE
+    US --> DB
+```
+
+### Data Flow
+
+```
+Child plays games in browser
+  → Frontend captures events (keystroke timing, responses, scores)
+  → POST /api/v1/sessions/{sid}/events (batched, ~every 2s)
+  → Backend validates via Pydantic schemas
+  → Events persisted to PostgreSQL (events table)
+  → On game completion: POST /api/v1/sessions/{sid}/complete
+  → Feature Service aggregates event logs → session features
+  → Model Service loads Neuroformer + scaler, runs inference
+  → Returns: { risk_score: 0.73, risk_tier: "High", confidence_interval: [0.65, 0.81] }
+  → Frontend renders real-time risk dashboard
+```
+
+### API Design (Key Endpoints)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/api/v1/sessions` | Create new game session |
+| `POST` | `/api/v1/sessions/{sid}/events` | Batch-append events |
+| `POST` | `/api/v1/sessions/{sid}/complete` | Finalize session, trigger feature aggregation |
+| `GET`  | `/api/v1/sessions/{sid}/features` | Get aggregated features |
+| `POST` | `/api/v1/inference/predict` | Run Neuroformer inference |
+| `GET`  | `/api/v1/reports/{sid}` | Get risk report |
+| `GET`  | `/api/v1/users/{uid}/history` | Longitudinal session history |
+
+### Core Pydantic Models
+
+```python
+from pydantic import BaseModel, Field
+from enum import Enum
+from datetime import datetime
+
+class RiskTier(str, Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+class GameType(str, Enum):
+    SPACE_RANGER = "space_ranger"
+    WHACK_A_RAT = "whack_a_rat"
+    TREASURE_TRAIL = "treasure_trail"
+    BUZZ_WIRE = "buzz_wire"
+
+class GameEvent(BaseModel):
+    timestamp_ms: int
+    event_type: str
+    event_value: dict = Field(default_factory=dict)
+    game_type: GameType
+
+class SessionCreate(BaseModel):
+    player_id: str
+    age: int = Field(ge=3, le=100)
+    gender: str
+    difficulty: str = "Medium"
+
+class SessionFeatures(BaseModel):
+    session_id: str
+    attention_final_score: float | None = None
+    rockets_hit_final: int | None = None
+    rt_mean_ms: float | None = None
+    rt_std_ms: float | None = None
+    rt_hit_rate: float | None = None
+    memory_accuracy: float | None = None
+    memory_rt_mean_ms: float | None = None
+
+class RiskPrediction(BaseModel):
+    session_id: str
+    risk_score: float = Field(ge=0.0, le=1.0, description="π(s) from Neuroformer")
+    risk_tier: RiskTier
+    threshold_used: float
+    model_version: str
+    disclaimer: str = "Screening tool only — not a clinical diagnosis"
+```
+
+### Storage Design
+
+| What | Where | Why |
+|------|-------|-----|
+| Game events (raw) | PostgreSQL `events` table | Queryable, indexed by session_id |
+| Session features | PostgreSQL [features](file:///c:/Users/dives/my-streamlit-app/train_neuroformer.py#400-502) table | Aggregated, ready for inference |
+| User/participant data | PostgreSQL `users` table | PII isolated, encrypted at rest |
+| Model weights (.pth) | `artifacts/` dir or S3 | Versioned with experiment ID |
+| Scaler + meta (.pkl) | Same as model | Must be co-versioned |
+| Session metadata | PostgreSQL `sessions` table | Replaces [session_metadata.xlsx](file:///c:/Users/dives/my-streamlit-app/session_metadata.xlsx) |
+
+### Observability Plan
+
+| Layer | Tool | What |
+|-------|------|------|
+| **Logging** | `structlog` + JSON | Request tracing, inference latency, feature quality |
+| **Metrics** | Prometheus + Grafana | API latency p50/p99, inference time, error rates |
+| **Traces** | OpenTelemetry | End-to-end request tracing |
+| **ML Monitoring** | Custom + MLflow | Feature drift, prediction distribution, model accuracy |
+
+---
+
+## B. Phased Rebuild Roadmap
+
+### Phase 0: Repo Cleanup + Baseline Reproducibility
+**Goal**: Make the existing code work reliably, create a clean repo, document the baseline.
+
+| Item | Detail |
+|------|--------|
+| **Deliverables** | Clean repo with `pyproject.toml`, reproducible `Neuroformer T=1` training, seed data, passing smoke tests |
+| **Effort** | ~1 week |
+| **Python skills** | Packaging, virtual environments, `pyproject.toml`, type hints, docstrings |
+
+#### Tasks
+1. Initialize git repo with proper `.gitignore`
+2. Create `pyproject.toml` with dependencies (torch, pandas, scikit-learn, fastapi, etc.)
+3. Add type hints to all functions in [train_neuroformer.py](file:///c:/Users/dives/my-streamlit-app/train_neuroformer.py)
+4. Create `/data/seed/` with sample Excel files for each game (synthetic data)
+5. Write `scripts/train_baseline.py` — reproducible training from seed data
+6. Write `scripts/generate_synthetic_data.py` — Faker-based synthetic game data generator
+7. Add `README.md` with setup instructions
+8. **Acceptance**: `python scripts/train_baseline.py` produces a model that gives valid π(s) on synthetic data
+
+---
+
+### Phase 1: Modularization + FastAPI Backend
+**Goal**: Break the monolith into a clean Python package with FastAPI service boundaries.
+
+| Item | Detail |
+|------|--------|
+| **Deliverables** | `sankalp/` Python package, FastAPI app, Pydantic schemas, working `/predict` endpoint |
+| **Effort** | ~2 weeks |
+| **Python skills** | Packages/modules, FastAPI, Pydantic, dependency injection, async/await, `__init__.py` |
+
+#### Target Repo Structure
+```
+sankalp/
+├── pyproject.toml
+├── README.md
+├── sankalp/                    # Main Python package
+│   ├── __init__.py
+│   ├── api/                    # FastAPI app
+│   │   ├── __init__.py
+│   │   ├── main.py             # App factory
+│   │   ├── routes/
+│   │   │   ├── sessions.py
+│   │   │   ├── inference.py
+│   │   │   └── reports.py
+│   │   ├── schemas.py          # Pydantic models
+│   │   └── dependencies.py     # DI for model loading
+│   ├── core/                   # Business logic
+│   │   ├── __init__.py
+│   │   ├── features.py         # Feature aggregation
+│   │   └── risk.py             # Risk tier logic
+│   ├── ml/                     # ML module
+│   │   ├── __init__.py
+│   │   ├── neuroformer.py      # Model definition
+│   │   ├── training.py         # Training loop
+│   │   ├── inference.py        # Inference engine
+│   │   └── artifacts.py        # Save/load model+scaler+meta
+│   ├── data/                   # Data access
+│   │   ├── __init__.py
+│   │   ├── models.py           # SQLAlchemy/DB models
+│   │   └── repository.py       # Data access patterns
+│   └── config.py               # Settings via pydantic-settings
+├── frontend/                   # React/Next.js frontend (Phase 4)
+├── scripts/
+│   ├── train_baseline.py
+│   └── generate_synthetic_data.py
+├── tests/
+│   ├── test_features.py
+│   ├── test_neuroformer.py
+│   ├── test_inference.py
+│   └── test_api.py
+├── artifacts/                  # Model weights, scaler, meta
+├── data/
+│   └── seed/                   # Synthetic seed data
+├── docker-compose.yml
+└── Dockerfile
+```
+
+#### Tasks
+1. Create `sankalp/` package structure
+2. Extract [Neuroformer](file:///c:/Users/dives/my-streamlit-app/train_neuroformer.py#91-120) class → `sankalp/ml/neuroformer.py`
+3. Extract feature aggregation → `sankalp/core/features.py`
+4. Create Pydantic schemas → `sankalp/api/schemas.py`
+5. Build FastAPI app with `/predict` and `/sessions` routes
+6. Add `sankalp/config.py` using `pydantic-settings` for env-based config
+7. Write unit tests for feature aggregation and model forward pass
+8. **Acceptance**: `pytest tests/` passes; `uvicorn sankalp.api.main:app` starts and `/predict` returns valid π(s)
+
+---
+
+### Phase 3: High-Performance Web Frontend Rewrite
+- **Phase 1: Modularization + REST API**. Refactor code into a proper Python package (`sankalp/`), build FastAPI endpoints with robust schemas, and implement proper dependency injection + logging.
+- **Phase 2: Space Ranger UX/UI (Streamlit)**. (Completed but deprecated in favor of Phase 3).
+- **Phase 3: High-Performance Web Frontend Rewrite**. Abandon Streamlit. Serve a custom HTML5/CSS/JS frontend directly from the FastAPI backend using `StaticFiles`. This allows 60fps canvas games, eliminating the "laggy and clanky" feel of Streamlit for arcade games.
+- **Phase 4: Database Integration**. Move from in-memory / CSV logs to PostgreSQL using SQLAlchemy and Alembic. Implement proper caching using Redis.
+- **Phase 5: MLOps + Productionization**. Integrate MLflow for experiment tracking, implement longitudinal analysis (T>1), and containerize the system.**:
+  - Space Ranger: True 60fps 2D collision, smooth particles.
+  - Whack-a-Rat: Large, interactive CSS grids/SVG graphics.
+  - Treasure Trail: Multi-step pattern sequences instead of simple single diamonds.
+
+## Phase 4: Database Integratione Hardening
+**Goal**: Replace Excel with proper database, add validation, create data versioning.
+
+| Item | Detail |
+|------|--------|
+| **Deliverables** | PostgreSQL schema, SQLAlchemy models, Alembic migrations, validated data pipeline |
+| **Effort** | ~1.5 weeks |
+| **Python skills** | SQLAlchemy, Alembic, database design, data validation, migrations |
+
+#### Tasks
+1. Design PostgreSQL schema (sessions, events, features, users)
+2. Create SQLAlchemy ORM models → `sankalp/data/models.py`
+3. Set up Alembic for migrations
+4. Create repository pattern → `sankalp/data/repository.py`
+5. Migrate [aggregate_features()](file:///c:/Users/dives/my-streamlit-app/train_neuroformer.py#400-502) to work from DB instead of Excel
+6. Add data validation at ingestion (reject malformed events)
+7. **Acceptance**: Full pipeline from event ingestion → DB → features → inference works with PostgreSQL
+
+---
+
+### Phase 5: Training Pipeline + Experiment Tracking
+**Goal**: Professional training pipeline with reproducibility and experiment tracking.
+
+| Item | Detail |
+|------|--------|
+| **Deliverables** | MLflow integration, automated training script, model registry, hyperparameter configs |
+| **Effort** | ~1.5 weeks |
+| **Python skills** | MLflow, YAML configs, experiment tracking, model versioning, class imbalance handling |
+
+#### Tasks
+1. Integrate MLflow for experiment tracking
+2. Create `configs/` directory with YAML training configs
+3. Implement proper train/val/test split with stratification
+4. Add early stopping + learning rate scheduling
+5. Log metrics, confusion matrices, feature importance to MLflow
+6. Create model registry (versioned artifacts: model + scaler + meta + config)
+7. Add class imbalance handling: focal loss + SMOTE as options
+8. **Acceptance**: Full training run logged in MLflow, model artifacts versioned, reproducible from config
+
+---
+
+### Phase 4: Frontend Revamp
+**Goal**: Replace Streamlit with a premium, interactive web frontend.
+
+| Item | Detail |
+|------|--------|
+| **Deliverables** | React/Next.js frontend with games, dashboards, reports, real-time feedback |
+| **Effort** | ~3 weeks |
+| **Python skills** | API integration, WebSocket design (backend side) |
+
+#### Tasks
+1. Initialize Next.js project with TypeScript
+2. Implement game UIs with Canvas/Phaser.js for fluid animations
+3. Build onboarding flow (consent, demographics, child-friendly UX)
+4. Implement real-time event streaming (WebSocket) to backend
+5. Build risk dashboard with animated gauges, charts (Recharts/D3)
+6. Build parent/clinician report page (printable PDF)
+7. Add longitudinal tracking view (session history over time)
+8. Dark mode, accessibility, responsive design
+9. **Acceptance**: Full game → inference → dashboard flow works end-to-end
+
+---
+
+### Phase 5: Next-Level Improvements (Paper Future Work)
+**Goal**: Implement the future work items from the paper, elevating the project beyond the baseline.
+
+| Item | Detail |
+|------|--------|
+| **Deliverables** | T > 1 Neuroformer, additional modality hooks, explainability, longitudinal model |
+| **Effort** | ~3 weeks |
+| **Python skills** | Advanced PyTorch, attention mechanisms, SHAP/LIME, time-series modeling |
+
+#### Tasks
+1. Implement T > 1 Neuroformer (true sequence transformer — see Section C below)
+2. Add positional encoding for temporal sequences
+3. Implement SHAP/LIME explainability for risk predictions
+4. Add hooks for additional modalities (webcam-based fidget detection, touch pressure)
+5. Build longitudinal model: track π(s) across sessions over weeks/months
+6. Implement attention visualization (which features/time-steps drive the prediction)
+7. **Acceptance**: T > 1 model trains and produces valid predictions; explainability dashboard shows feature attributions
+
+---
+
+## C. Neuroformer Implementation Plan
+
+### Architecture Overview
+
+The Neuroformer is a lightweight transformer-based classifier for tabular cognitive features.
+
+```mermaid
+graph LR
+    A[Input: d_features] --> B["fc_in: Linear(d_in → d_model)"]
+    B --> C["reshape: (B, T, d_model)"]
+    C --> D["+ Positional Encoding (T>1 only)"]
+    D --> E["TransformerEncoder(layers=2, heads=4)"]
+    E --> F["pooling: mean over T"]
+    F --> G["Dropout(0.2)"]
+    G --> H["fc_out: Linear(d_model → n_classes)"]
+    H --> I["Softmax → π(s)"]
+```
+
+### Clean PyTorch Implementation Outline
+
+```python
+class NeuroformerV2(nn.Module):
+    """Paper-faithful Neuroformer with optional T>1 support.
+    
+    When seq_len=1 (default): reduces to residual MLP through a single
+    transformer step — exactly matching the paper's baseline.
+    
+    When seq_len>1: enables true temporal modeling over multiple
+    game sessions or time windows within a session.
+    """
+    
+    def __init__(
+        self,
+        input_dim: int,
+        d_model: int = 128,
+        n_heads: int = 4,
+        n_layers: int = 2,
+        dropout: float = 0.2,
+        n_classes: int = 2,
+        max_seq_len: int = 64,
+    ) -> None:
+        super().__init__()
+        self.input_proj = nn.Linear(input_dim, d_model)
+        self.pos_encoding = PositionalEncoding(d_model, max_seq_len)
+        
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=d_model * 4,
+            dropout=dropout,
+            batch_first=True,
+            activation="gelu",
+        )
+        self.transformer = nn.TransformerEncoder(
+            encoder_layer, num_layers=n_layers
+        )
+        self.pool = nn.AdaptiveAvgPool1d(1)  # mean pool over sequence
+        self.classifier = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(d_model, n_classes),
+        )
+    
+    def forward(
+        self, x: torch.Tensor, mask: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """
+        Args:
+            x: (batch, seq_len, input_dim) for T>1
+               OR (batch, input_dim) for T=1 (auto-unsqueezes)
+            mask: optional padding mask (batch, seq_len)
+        Returns:
+            logits: (batch, n_classes)
+        """
+        if x.dim() == 2:
+            x = x.unsqueeze(1)  # (B, 1, d_in) — paper baseline
+        
+        x = self.input_proj(x)           # (B, T, d_model)
+        x = self.pos_encoding(x)         # (B, T, d_model)
+        x = self.transformer(x, src_key_padding_mask=mask)
+        
+        # Pool: mean over time dimension
+        x = x.transpose(1, 2)            # (B, d_model, T)
+        x = self.pool(x).squeeze(-1)     # (B, d_model)
+        
+        return self.classifier(x)        # (B, n_classes)
+```
+
+### Training Loop Design
+
+```python
+def train_neuroformer(config: TrainConfig) -> TrainResult:
+    """Full training loop with proper engineering practices."""
+    
+    # 1. Data loading + validation
+    dataset = ADHDDatasetV2(config.data_path, config.label_column)
+    train_set, val_set, test_set = stratified_split(dataset, [0.7, 0.15, 0.15])
+    
+    # 2. Scaling (fit on train only!)
+    scaler = StandardScaler()
+    scaler.fit(train_set.features)
+    train_set.apply_scaler(scaler)
+    val_set.apply_scaler(scaler)
+    test_set.apply_scaler(scaler)
+    
+    # 3. Class imbalance
+    class_weights = compute_class_weight("balanced", ...)
+    criterion = FocalLoss(alpha=class_weights, gamma=2.0)
+    # OR: criterion = nn.CrossEntropyLoss(weight=class_weights)
+    
+    # 4. Model + optimizer
+    model = NeuroformerV2(input_dim=..., n_classes=...)
+    optimizer = AdamW(model.parameters(), lr=config.lr, weight_decay=1e-4)
+    scheduler = CosineAnnealingLR(optimizer, T_max=config.epochs)
+    
+    # 5. Training with early stopping
+    early_stopper = EarlyStopper(patience=10, min_delta=0.001)
+    best_model_state = None
+    
+    for epoch in range(config.epochs):
+        train_loss = train_one_epoch(model, train_loader, criterion, optimizer)
+        val_metrics = evaluate(model, val_loader, criterion)
+        scheduler.step()
+        
+        # Log to MLflow
+        mlflow.log_metrics({
+            "train_loss": train_loss,
+            "val_loss": val_metrics.loss,
+            "val_accuracy": val_metrics.accuracy,
+            "val_f1": val_metrics.f1,
+        }, step=epoch)
+        
+        if early_stopper.should_stop(val_metrics.loss):
+            break
+        if val_metrics.is_best:
+            best_model_state = model.state_dict()
+    
+    # 6. Final test evaluation
+    model.load_state_dict(best_model_state)
+    test_metrics = evaluate(model, test_loader, criterion)
+    
+    # 7. Save artifacts
+    save_artifacts(model, scaler, meta, config)
+    
+    return TrainResult(test_metrics=test_metrics, ...)
+```
+
+### Artifact Management
+
+```python
+@dataclass
+class ModelArtifacts:
+    """Everything needed to reproduce inference."""
+    model_state: dict          # model.state_dict()
+    scaler: StandardScaler     # fitted scaler
+    feature_columns: list[str] # ordered feature names
+    label_mapping: dict[int, str]  # {0: "Non-ADHD", 1: "ADHD"}
+    config: TrainConfig        # full training config
+    metrics: dict              # final test metrics
+    version: str               # semver or git hash
+    created_at: datetime       # timestamp
+
+def save_artifacts(artifacts: ModelArtifacts, path: Path) -> None:
+    """Save all artifacts as a single versioned bundle."""
+    path.mkdir(parents=True, exist_ok=True)
+    torch.save(artifacts.model_state, path / "model.pth")
+    joblib.dump(artifacts.scaler, path / "scaler.joblib")
+    with open(path / "meta.json", "w") as f:
+        json.dump({
+            "feature_columns": artifacts.feature_columns,
+            "label_mapping": artifacts.label_mapping,
+            "config": asdict(artifacts.config),
+            "metrics": artifacts.metrics,
+            "version": artifacts.version,
+            "created_at": artifacts.created_at.isoformat(),
+        }, f, indent=2)
+```
+
+### T=1 Baseline vs T>1 Upgrade
+
+| Aspect | T=1 (Paper Baseline) | T>1 (Upgrade) |
+|--------|---------------------|---------------|
+| **Input** | (B, d_features) → unsqueeze → (B, 1, d_model) | (B, T, d_features) → (B, T, d_model) |
+| **What T represents** | Single session snapshot | Multiple time windows within a session OR multiple past sessions |
+| **Positional encoding** | No effect (single position) | Required — encodes temporal order |
+| **Attention** | Self-attention on 1 token = identity + residual | True multi-head attention across time steps |
+| **Effective architecture** | Residual MLP | Genuine transformer |
+| **Risk score** | π(s) = softmax(classifier(mean_pool(transformer(x)))) | Same formula — architecture change is internal |
+| **Paper fidelity** | ✅ Exact match | ✅ Extension, not contradiction — paper explicitly suggests this |
+
+**How to construct T>1 sequences**:
+1. **Within-session**: split a game session into time windows (e.g., every 30 seconds), compute features per window → T = number of windows
+2. **Cross-session**: use last T sessions for the same player → longitudinal risk tracking
+3. **Padding**: use attention mask for sequences shorter than max_T
+
+---
+
+## D. Productization
+
+### Onboarding & Consent
+- Age-appropriate consent flow; guardian consent for minors
+- Clear explanation of what data is collected and why
+- Opt-out mechanism with data deletion
+
+### Child-Safe UX
+- Large, colorful buttons; emoji-rich; encouraging feedback (never punitive)
+- No raw "ADHD" labels shown to children — only shown to guardians/clinicians
+- Reward animations, badges, streak tracking
+
+### Parent/Clinician Dashboard
+- Session-over-session risk trend chart
+- Feature breakdown (which game areas show concern)
+- Downloadable PDF report with model disclaimer
+- Compare against age-normed benchmarks (when data available)
+
+### Model Disclaimers (Critical)
+> ⚠️ Every report MUST include: "This is a screening tool for research purposes only. It does NOT provide a clinical diagnosis. Please consult a qualified healthcare professional for any concerns about ADHD."
+
+### Deployment Options
+
+| Option | Best For | Stack |
+|--------|----------|-------|
+| **Local (dev)** | Development + demos | `docker-compose up` (FastAPI + PostgreSQL + frontend) |
+| **Cloud (minimal)** | Portfolio showcase | Railway / Render / Fly.io (free tier) |
+| **Cloud (production)** | Real users | AWS ECS/GCP Cloud Run + managed PostgreSQL + S3 |
+| **Resume version** | Interviews | Docker Compose + GitHub README with demo video |
+
+### "AI Engineer Resume" Version
+Deploy the simplest credible version:
+1. **GitHub repo** with clean README, architecture diagram, and demo GIF
+2. **Docker Compose** one-liner: `docker compose up` → full stack running
+3. **Live demo** on Railway/Render (free tier)
+4. **Key highlights for resume**: FastAPI + PyTorch + Pydantic + PostgreSQL + MLflow + Docker + CI/CD
+
+---
+
+## E. Risks & Contradictions Analysis
+
+### 1. Transformer at T=1 is an MLP
+- **Risk**: Reviewers/interviewers may challenge this
+- **Resolution**: Paper explicitly documents this limitation. Your plan: implement T=1 baseline first (paper faithful), then T>1 upgrade. Both share the same `NeuroformerV2` class — toggling via `seq_len`
+
+### 2. Gaze data is never collected
+- **Risk**: Paper mentions gaze columns; code has them but they're always `None`
+- **Resolution**: Document that gaze modality is a placeholder for future webcam integration. Remove fake gaze columns from the T=1 feature set (they'd be all-null and add noise)
+
+### 3. No real clinical data
+- **Risk**: Model trained on synthetic/self-labeled data; paper claims "accuracy" metrics
+- **Resolution**: Be transparent: "Validated on synthetic dataset for architectural proof-of-concept. Clinical validation requires IRB-approved study." Add a `data_source` field to training metadata.
+
+### 4. Class imbalance not properly handled
+- **Risk**: Current code uses `compute_class_weight("balanced")` but this alone may be insufficient
+- **Resolution**: Add focal loss option, SMOTE for oversampling, stratified splits everywhere
+
+### 5. Feature scaler fitted on all data (data leakage)
+- **Risk**: In `ADHDDataset.__init__()`, [StandardScaler](file:///c:/Users/dives/my-streamlit-app/train_neuroformer.py#29-35) is fitted on the full dataset including test data
+- **Resolution**: In the new pipeline, fit scaler ONLY on training data, then transform val/test. This is already fixed in the plan's training loop.
+
+### 6. Buzz Wire / Steady Tap in [app_trimmed.tmp](file:///c:/Users/dives/my-streamlit-app/app_trimmed.tmp) are disconnected
+- **Risk**: These games exist in a separate temp file and aren't integrated into the main app
+- **Resolution**: Phase 1 will integrate all games into the modular package. Dead code will be removed.
+
+### 7. Excel-based storage won't scale
+- **Risk**: Concurrent writes to [.xlsx](file:///c:/Users/dives/my-streamlit-app/session_metadata.xlsx) files can corrupt data; no transactions
+- **Resolution**: Phase 2 migrates to PostgreSQL. Excel export remains as a download/export feature only.
+
+---
+
+## Verification Plan
+
+### Automated Tests (Phase 0–1)
+
+```bash
+# Run all unit tests
+pytest tests/ -v --cov=sankalp --cov-report=term-missing
+
+# Specific test suites
+pytest tests/test_neuroformer.py -v   # Model forward pass, shape checks
+pytest tests/test_features.py -v      # Feature aggregation correctness
+pytest tests/test_api.py -v           # FastAPI endpoint tests
+pytest tests/test_schemas.py -v       # Pydantic validation
+```
+
+### Integration Tests (Phase 2+)
+
+```bash
+# Start test database via Docker
+docker compose -f docker-compose.test.yml up -d
+
+# Run integration tests
+pytest tests/integration/ -v --db-url=postgresql://test:test@localhost:5433/sankalp_test
+```
+
+### Manual Verification
+1. **Baseline reproducibility**: Run `scripts/train_baseline.py`, verify model produces valid π(s) ∈ [0,1] on synthetic data
+2. **API smoke test**: Start FastAPI with `uvicorn sankalp.api.main:app --reload`, hit `/docs` in browser, test `/predict` with sample JSON
+3. **End-to-end flow**: Play all games → trigger inference → verify risk report displays correctly
+4. **Docker**: Run `docker compose up`, verify full stack starts and responds
+
+> [!TIP]
+> I recommend starting with Phase 0 immediately — it's the foundation everything else builds on, and it will teach you the most about Python packaging, type hints, and clean code structure.
